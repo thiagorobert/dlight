@@ -1,0 +1,10 @@
+[Unit]
+Description=Desk lamp: do what the schedule asks for now
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/lamp tick
+TimeoutStartSec=50
+# Only what the tool prints reaches the journal, not a "Starting"/"Finished" pair every minute.
+SyslogLevel=notice
+LogLevelMax=notice

@@ -1,0 +1,556 @@
+#!/usr/bin/python3 -I
+"""lamp: control a Google dLight desk lamp over the local network. Python standard library only.
+
+  lamp status              is it on, how bright, how warm
+  lamp on | off | toggle
+  lamp bright N            1-100 (turns the lamp on)
+  lamp warm N              0 = cool ... 100 = warm, or 2600-6000 in kelvin (turns the lamp on)
+  lamp fade N SECONDS [W]  go slowly to brightness N (0 = off), and to warmth W if given; a touch on the lamp stops it
+  lamp attention on | off  a calm, visible change of colour, and back to exactly the state before; a touch ends it
+  lamp info                model and versions
+  lamp find                look for the lamp on the network and remember its address
+  lamp schedule            show the set times that come next
+  lamp tick                do what is due now (run every minute by lamp.timer; --dry only says it)
+
+Files: ~/.config/lamp/lamp.json (the lamp's name and address, found by itself), ~/.config/lamp/schedule.txt (set times),
+~/.local/state/lamp/ (which set time was done last, and what to put back after a signal or a fade to 0).
+"""
+import contextlib, datetime as dt, fcntl, json, math, os, socket, struct, sys, time
+from zoneinfo import ZoneInfo
+
+HOME = os.environ.get('LAMP_HOME')  # tests only: keeps all files in one folder
+CONF = HOME or os.path.expanduser('~/.config/lamp')
+STATE = HOME or os.path.expanduser('~/.local/state/lamp')
+COOL, WARM = 6000, 2600
+TRY = 10 * 60      # how long a set time is tried again while the lamp does not answer
+SIGNAL = 30 * 60   # an attention signal ends by itself after this
+
+
+class LampError(Exception):
+    pass
+
+
+# ---------- the lamp: one JSON question per TCP connection on port 3333; the answer has a 4-byte length in front ----------
+
+def dns_name(d, i):
+    parts, end, hops = [], None, 0
+    while d[i]:
+        if d[i] >= 0xC0:
+            end = end or i + 2
+            i = (d[i] & 0x3F) << 8 | d[i + 1]
+            hops += 1
+            if hops > 20:
+                raise ValueError('loop in name')
+        else:
+            parts.append(d[i + 1:i + 1 + d[i]].decode(errors='replace'))
+            i += 1 + d[i]
+    return '.'.join(parts), end or i + 1
+
+
+def lamps_in(d, ip):
+    """The lamps named in one mDNS answer: {name: address}."""
+    found = {}
+    try:
+        n, i = struct.unpack('>6H', d[:12]), 12
+        for _ in range(n[2]):
+            i = dns_name(d, i)[1] + 4
+        for _ in range(sum(n[3:])):
+            _, i = dns_name(d, i)
+            kind, _, _, size = struct.unpack('>HHIH', d[i:i + 10])
+            i += 10
+            if kind == 12:
+                who = dns_name(d, i)[0].split('.')[0]
+                if who.upper().startswith('GLAMP_'):
+                    found[who[6:]] = ip
+            i += size
+    except (ValueError, IndexError, struct.error):
+        pass
+    return found
+
+
+def find(name=None, wait=4.0):
+    """Asks the network (mDNS) for lamps of this type, twice. Returns {name: address}; stops early once name is found."""
+    q = struct.pack('>6H', 0, 0, 1, 0, 0, 0) + b'\x05_ged7\x04_tcp\x05local\0' + struct.pack('>HH', 12, 0x8001)
+    found, start, asked = {}, time.monotonic(), 0
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+        while (gone := time.monotonic() - start) < wait and not (name and name in found):
+            if gone >= asked * wait / 2:
+                asked += 1
+                try:
+                    s.sendto(q, ('224.0.0.251', 5353))
+                except OSError as e:
+                    raise LampError(f'no network: {e.strerror}')
+            s.settimeout(0.3)
+            try:
+                d, (ip, _) = s.recvfrom(9000)
+            except socket.timeout:
+                continue
+            found.update(lamps_in(d, ip))
+    return found
+
+
+def load(folder, name):
+    try:
+        with open(f'{folder}/{name}') as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def save(folder, name, data):
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    tmp = f'{folder}/{name}.{os.getpid()}'
+    with open(tmp, 'w') as f:
+        json.dump(data, f)
+    os.replace(tmp, f'{folder}/{name}')
+
+
+def forget(name):
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(f'{STATE}/{name}')
+
+
+def remember():
+    known = load(CONF, 'lamp.json')
+    seen = find(known.get('id'))
+    if known.get('id'):
+        seen = {k: v for k, v in seen.items() if k == known['id']}
+    if not seen:
+        raise LampError('the lamp does not answer on this network')
+    if len(seen) > 1:
+        raise LampError(f'more than one lamp here: {seen}; put the right one in {CONF}/lamp.json')
+    (who, ip), = seen.items()
+    save(CONF, 'lamp.json', {**known, 'id': who, 'host': ip})
+    return {**known, 'id': who, 'host': ip}
+
+
+class Lamp:
+    def __init__(self):
+        self.lamp = load(CONF, 'lamp.json')
+        if not {'id', 'host'} <= self.lamp.keys():
+            self.lamp = remember()
+
+    def ask(self, kind, commands=()):
+        try:
+            return self.once(kind, commands)
+        except OSError:
+            # The router may have given it a new address. All commands set a value, so sending twice does no harm.
+            old = self.lamp['host']
+            self.lamp = remember()
+            time.sleep(1 if self.lamp['host'] == old else 0)
+            try:
+                return self.once(kind, commands)
+            except OSError as e:
+                raise LampError(f'no answer from the lamp: {e}')
+
+    def once(self, kind, commands):
+        msg = {'commandId': str(time.time_ns()), 'deviceId': self.lamp['id'], 'commandType': kind, 'commands': list(commands)}
+        with socket.create_connection((self.lamp['host'], self.lamp.get('port', 3333)), timeout=6) as s:
+            s.sendall(json.dumps(msg).encode() + b'\n')
+            f = s.makefile('rb')
+            head = f.read(4)
+            if len(head) < 4:
+                raise ConnectionError('it closed the connection')
+            size = struct.unpack('>I', head)[0]
+            if size > 10240:
+                raise ConnectionError('this is not the lamp')
+            body = f.read(size)
+        if len(body) < size:
+            raise ConnectionError('half an answer')
+        try:
+            r = json.loads(body) if body else {'status': 'SUCCESS'}
+        except ValueError:
+            raise ConnectionError('this is not the lamp')
+        if r.get('status') != 'SUCCESS':
+            raise LampError(f'the lamp said {r.get("status")}')
+        return r
+
+    def get(self):
+        s = self.ask('QUERY_DEVICE_STATES')['states']
+        return bool(s['on']), int(s['brightness']), int(s['color']['temperature'])
+
+    def set(self, on=None, bright=None, kelvin=None):
+        """Brightness and colour each turn the lamp on, so an 'off' has to come last."""
+        c = []
+        if on:
+            c.append({'on': True})
+        if bright is not None:
+            c.append({'brightness': bright})
+        if kelvin is not None:
+            c.append({'color': {'temperature': kelvin}})
+        if on is False:
+            c.append({'on': False})
+        self.ask('EXECUTE', c)
+
+    def switch(self, on, bright=None, kelvin=None, now=None):
+        """An order from a person or the schedule. It ends an attention signal; what the order leaves open goes back to
+        what it was before the signal, unless a hand changed the lamp since."""
+        signal = load(STATE, 'attention.json')
+        if signal or (on and bright is None and kelvin is None):
+            now = now or self.get()
+            old = None
+            if signal:
+                forget('attention.json')
+                if now[1:] == tuple(signal['now'][1:]):  # the same, or only switched off by hand
+                    old = signal['before']
+            elif not now[0]:
+                old = kept(now)
+            if old:
+                bright = old[1] if bright is None else bright
+                kelvin = old[2] if kelvin is None else kelvin
+        self.set(on, bright, kelvin)
+        forget('kept.json')
+
+    def info(self):
+        r = self.ask('QUERY_DEVICE_INFO')
+        return f'{r.get("deviceModel")}, hardware {r.get("hwVersion")}, software {r.get("swVersion")}, at {self.lamp["host"]}'
+
+
+# ---------- words ----------
+
+@contextlib.contextmanager
+def alone():
+    """The lamp takes one connection at a time, so only one 'lamp' talks to it at once."""
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    with open(f'{STATE}/lock', 'w') as f:
+        end = time.monotonic() + 20
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > end:
+                    raise LampError('another lamp command is still running')
+                time.sleep(0.02)
+        yield
+
+
+def number(word, low, high, what):
+    try:
+        n = int(word)
+    except ValueError:
+        n = None
+    if n is None or not low <= n <= high:
+        raise LampError(f'{what}: a whole number from {low} to {high}, not "{word}"')
+    return n
+
+
+def kelvin_of(word):
+    n = number(word, 0, COOL, 'warm')
+    if n <= 100:
+        return round((COOL - n * (COOL - WARM) / 100) / 100) * 100
+    return number(word, WARM, COOL, 'warm in kelvin')
+
+
+def parse_set(words):
+    """'on', 'off', 'on bright 60 warm 80', 'bright 60', 'warm 80' -> on, bright, kelvin"""
+    w = list(words)
+    if w == ['off']:
+        return False, None, None
+    if w[:1] == ['on']:
+        w = w[1:]
+    got = {}
+    while w:
+        if len(w) < 2 or w[0] not in ('bright', 'warm') or w[0] in got:
+            raise LampError(f'not understood: {" ".join(words)}')
+        got[w[0]] = number(w[1], 1, 100, 'bright') if w[0] == 'bright' else kelvin_of(w[1])
+        w = w[2:]
+    return True, got.get('bright'), got.get('warm')
+
+
+def text(s):
+    on, bright, kelvin = s
+    return f'{"on" if on else "off"}, brightness {bright}, warmth {round((COOL - kelvin) * 100 / (COOL - WARM))} ({kelvin} K)'
+
+
+def keep(before, now):
+    """The lamp is off with our own values in it: note the ones a plain 'on' should bring back."""
+    save(STATE, 'kept.json', {'before': before, 'now': now, 'at': time.time()})
+
+
+def kept(now):
+    k = load(STATE, 'kept.json')
+    if k and k['now'][1:] == list(now[1:]) and 0 <= time.time() - k['at'] < 86400:
+        return k['before']
+
+
+def glide(lamp, now, goal, seconds, step=lambda now: None):
+    """From one lit state to another in small steps. Reads before each step: a touch on the lamp ends it (returns None).
+    step(state) runs with each step, while no other lamp command can come between."""
+    way = [goal[i] - now[i] for i in (1, 2)]
+    if way == [0, 0]:
+        return now
+    start, first = time.monotonic(), now
+    pause = max(0.05, seconds / max(1, abs(way[0]), abs(way[1]) / 100))  # no more questions than there are steps
+    while True:
+        part = min(1.0, (time.monotonic() - start) / seconds) if seconds else 1.0
+        kelvin = round((first[2] + way[1] * part) / 100) * 100 if way[1] else first[2]
+        want = goal if part == 1.0 else (True, max(1, round(first[1] + way[0] * part)), kelvin)
+        with alone():
+            if lamp.get() != now:
+                return None
+            if want != now:
+                if step(want) is False:
+                    return None
+                lamp.set(None, *(w if w != n else None for w, n in zip(want[1:], now[1:])))
+                now = want
+        if part == 1.0:
+            return now
+        time.sleep(max(0.0, min(pause, start + seconds - time.monotonic())))
+
+
+def fade(bright, seconds, kelvin=None):
+    with alone():
+        lamp = Lamp()
+        now = lamp.get()
+        if not now[0] and bright == 0:
+            return now
+        if load(STATE, 'attention.json') or not now[0]:  # start from the state before a signal; from off, start at 1
+            lamp.switch(True, *((None, None) if now[0] else (1, None)), now=now)
+            now = lamp.get()
+    end = glide(lamp, now, (True, max(1, bright), kelvin or now[2]), seconds)
+    with alone():
+        if not end or lamp.get() != end:
+            raise LampError('the lamp was changed by hand or by another command; fade stopped')
+        if bright == 0:
+            lamp.set(on=False)
+            keep(now, (False, *end[1:]))
+        return lamp.get()
+
+
+# ---------- attention: a visible change until it is answered ----------
+# attention.json exists while the signal is on: the state before, the state we last set, and when it ends by itself.
+
+def attention_on(seconds=4, now=None):
+    now = now or time.time()
+    quiet = read_schedule()[3]
+    if quiet and in_quiet(now, *quiet):
+        return 'quiet hours, no signal'
+    with alone():
+        lamp = Lamp()
+        before = lamp.get()
+        old = load(STATE, 'attention.json')
+        if old and before == tuple(old['now']):
+            save(STATE, 'attention.json', {**old, 'until': now + SIGNAL})
+            return 'the signal is already on; 30 more minutes'
+        if not before[0]:
+            forget('attention.json')
+            return 'the lamp is off, no signal'
+        mine = {'id': time.time_ns(), 'before': before, 'now': before, 'until': now + SIGNAL}
+        save(STATE, 'attention.json', mine)
+    goal = (True, min(100, max(60, before[1] + 30)), COOL if before[2] <= (COOL + WARM) / 2 else WARM)
+    return 'signal on' if glide(lamp, before, goal, seconds, lambda s: note(mine, s)) else 'changed by hand meanwhile; signal ended'
+
+
+def note(mine, state):
+    """Writes down the next state of the signal; False when the signal was ended by someone else."""
+    if load(STATE, 'attention.json').get('id') != mine['id']:
+        return False
+    save(STATE, 'attention.json', {**mine, 'now': state})
+
+
+def attention_off(seconds=2):
+    with alone():
+        mine = load(STATE, 'attention.json')
+        if not mine:
+            return 'no signal is on'
+        lamp = Lamp()
+        now, before = lamp.get(), tuple(mine['before'])
+        mine['id'] = time.time_ns()  # a signal still coming on stops here
+        if now != tuple(mine['now']):
+            forget('attention.json')
+            if now == (False, *mine['now'][1:]):
+                keep(before, now)
+            return 'changed by hand meanwhile; left as it is'
+        save(STATE, 'attention.json', mine)
+    end = glide(lamp, now, before, seconds, lambda s: note(mine, s))
+    with alone():
+        if load(STATE, 'attention.json').get('id') == mine['id']:
+            forget('attention.json')
+    return 'signal off, lamp as before' if end else 'changed by hand meanwhile; left as it is'
+
+
+def in_quiet(now, start, end, zone):
+    t = dt.datetime.fromtimestamp(now, zone).time()
+    return start <= t < end if start <= end else t >= start or t < end
+
+
+# ---------- schedule ----------
+
+def sun(day, lat, lon, setting=True):
+    """Sunset (or sunrise) of that day in UTC, NOAA's formulas; good to about a minute."""
+    t = dt.datetime(day.year, day.month, day.day, 12, tzinfo=dt.timezone.utc) - dt.timedelta(hours=lon / 15)
+    for _ in range(3):
+        c = (t - dt.datetime(2000, 1, 1, 12, tzinfo=dt.timezone.utc)).total_seconds() / 86400 / 36525
+        L = math.radians((280.46646 + c * (36000.76983 + c * 0.0003032)) % 360)
+        M = math.radians(357.52911 + c * (35999.05029 - 0.0001537 * c))
+        e = 0.016708634 - c * 0.000042037
+        C = (1.914602 - c * 0.004817) * math.sin(M) + 0.019993 * math.sin(2 * M) + 0.000289 * math.sin(3 * M)
+        om = math.radians(125.04 - 1934.136 * c)
+        lam = L + math.radians(C - 0.00569 - 0.00478 * math.sin(om))
+        eps = math.radians(23.439291 - 0.0130042 * c + 0.00256 * math.cos(om))
+        dec = math.asin(math.sin(eps) * math.sin(lam))
+        y = math.tan(eps / 2) ** 2
+        eot = 4 * math.degrees(y * math.sin(2 * L) - 2 * e * math.sin(M) + 4 * e * y * math.sin(M) * math.cos(2 * L)
+                               - y * y / 2 * math.sin(4 * L) - 1.25 * e * e * math.sin(2 * M))
+        x = (math.cos(math.radians(90.833)) - math.sin(math.radians(lat)) * math.sin(dec)) / (math.cos(math.radians(lat)) * math.cos(dec))
+        if abs(x) > 1:
+            return None
+        minutes = 720 - 4 * lon - eot + (4 if setting else -4) * math.degrees(math.acos(x))
+        t = dt.datetime(day.year, day.month, day.day, tzinfo=dt.timezone.utc) + dt.timedelta(minutes=minutes)
+    return t
+
+
+def read_schedule():
+    """Lines: [weekdays|weekends] HH:MM|sunset|sunrise[+-minutes] what...   plus 'place LAT LON', 'zone NAME' and
+    'quiet HH:MM HH:MM' (no attention signal then).
+    Without 'zone' the computer's own time zone counts; 'sunset' and 'sunrise' need 'place'."""
+    lines, place, zone, quiet = [], None, None, None
+    try:
+        with open(f'{CONF}/schedule.txt') as f:
+            rows = f.read().splitlines()
+    except FileNotFoundError:
+        rows = []
+    for n, row in enumerate(rows, 1):
+        w = row.split('#')[0].lower().split()
+        if not w:
+            continue
+        try:
+            if w[0] == 'place':
+                place = float(w[1]), float(w[2])
+                continue
+            if w[0] == 'zone':
+                zone = ZoneInfo(row.split('#')[0].split()[1])
+                continue
+            if w[0] == 'quiet':
+                quiet = dt.time.fromisoformat(w[1].zfill(5)), dt.time.fromisoformat(w[2].zfill(5))
+                continue
+            days = range(7)
+            if w[0] in ('weekdays', 'weekends'):
+                days = range(5) if w[0] == 'weekdays' else range(5, 7)
+                w = w[1:]
+            when, what = w[0], w[1:]
+            base = next((b for b in ('sunset', 'sunrise') if when.startswith(b)), None)
+            if base:
+                shift = int(when[len(base):] or 0)
+                if abs(shift) > 240:
+                    raise ValueError('at most 240 minutes from the sun')
+                at = base, shift
+            else:
+                at = 'clock', dt.time.fromisoformat(when.zfill(5))
+            if not what:
+                raise ValueError('nothing to do')
+            parse_set(what)
+        except (ValueError, IndexError, KeyError, LampError) as e:
+            raise LampError(f'schedule.txt line {n} not understood ({row.strip()}): {e}')
+        lines.append((days, at, what))
+    if not place and any(at[0] != 'clock' for _, at, _ in lines):
+        raise LampError("schedule.txt: sunset and sunrise need a line 'place LATITUDE LONGITUDE'")
+    return lines, place, zone, quiet and (*quiet, zone)
+
+
+def times(start, end):
+    """All set times after start, up to end (seconds), in order: (when, what, zone)."""
+    lines, place, zone, _ = read_schedule()
+    out = []
+    day = dt.datetime.fromtimestamp(start, zone).date() - dt.timedelta(days=1)
+    while day <= dt.datetime.fromtimestamp(end, zone).date() + dt.timedelta(days=1):
+        for days, (kind, arg), what in lines:
+            if day.weekday() in days:
+                if kind == 'clock':
+                    t = dt.datetime.combine(day, arg, zone)
+                else:
+                    t = sun(day, *place, kind == 'sunset')
+                    t = t and t + dt.timedelta(minutes=arg)
+                if t and start < t.timestamp() <= end:
+                    out.append((t.timestamp(), what, zone))
+        day += dt.timedelta(days=1)
+    return sorted(out, key=lambda x: x[0])
+
+
+def tick(dry=False, now=None):
+    """Does the newest set time that has passed, once, however late: after a night without power the lamp gets the state
+    that belongs to now. Between two set times it leaves the lamp alone, so a hand on it wins. Also ends old signals."""
+    now = now or time.time()
+    past = load(STATE, 'schedule.json')
+    done = past.get('done')
+    if done is None or done > now + 60:  # first run, or the clock was wrong: start from here, change nothing
+        if not dry:
+            save(STATE, 'schedule.json', {'done': now})
+        return 'started; nothing done for times before now'
+    with contextlib.suppress(FileNotFoundError):  # a time written into the file after it has passed waits for tomorrow
+        done = max(done, min(now, os.stat(f'{CONF}/schedule.txt').st_mtime))
+    due = times(max(done, now - 7 * 86400), now)
+    if due:
+        t, what, zone = due[-1]
+        label = f'{dt.datetime.fromtimestamp(t, zone):%a %H:%M} {" ".join(what)}'
+        if dry:
+            return f'would do: {label}'
+        first = past['first'] if past.get('trying') == t else now
+        try:
+            with alone():
+                Lamp().switch(*parse_set(what))
+        except LampError as e:
+            if now - first < TRY:
+                save(STATE, 'schedule.json', {**past, 'trying': t, 'first': first})
+                return f'{label}: {e}; trying again in a minute'
+            save(STATE, 'schedule.json', {'done': t})
+            return f'GAVE UP: {label}: {e}'
+        save(STATE, 'schedule.json', {'done': t})
+        return f'done: {label}'
+    signal, quiet = load(STATE, 'attention.json'), read_schedule()[3]
+    if signal and (now >= signal['until'] or quiet and in_quiet(now, *quiet)):
+        return 'signal too old: ' + ('would end it' if dry else attention_off())
+
+
+def main(argv):
+    word, rest = (argv[0], argv[1:]) if argv else ('help', [])
+    if word in ('help', '-h', '--help'):
+        print(__doc__.strip())
+    elif word in ('status', 'info') and not rest:
+        with alone():
+            lamp = Lamp()
+            print(text(lamp.get()) if word == 'status' else lamp.info())
+    elif word in ('on', 'off', 'bright', 'warm') or argv == ['toggle']:
+        with alone():
+            lamp = Lamp()
+            now = lamp.get() if word == 'toggle' else None
+            want = (not now[0], None, None) if now else parse_set(argv)
+            lamp.switch(*want, now=now)
+            if now:  # the key on the desk: no time for a second look
+                return
+            got = lamp.get()
+        print(text(got))
+        if got[0] != want[0] or any(w not in (None, g) for w, g in zip(want[1:], got[1:])):
+            raise LampError('the lamp did not do what was asked')
+    elif word == 'attention' and rest in (['on'], ['off']):
+        print(attention_on() if rest == ['on'] else attention_off())
+    elif word == 'fade' and len(rest) in (2, 3):
+        goal, seconds = number(rest[0], 0, 100, 'brightness'), number(rest[1], 0, 7200, 'seconds')
+        print(text(fade(goal, seconds, kelvin_of(rest[2]) if len(rest) == 3 else None)))
+    elif word == 'find' and not rest:
+        print('found at', remember()['host'])
+    elif word == 'schedule' and not rest:
+        now = time.time()
+        plan = times(now, now + 2 * 86400)
+        for t, what, zone in plan:
+            print(f'{dt.datetime.fromtimestamp(t, zone):%a %b %d %H:%M}  {" ".join(what)}')
+        if not plan:
+            print(f'no set times in the next two days ({CONF}/schedule.txt)')
+    elif word == 'tick' and rest in ([], ['--dry']):
+        said = tick(dry=bool(rest))
+        if said:
+            print(said)
+    else:
+        raise LampError(f'not understood: {" ".join(argv)} (try: lamp help)')
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv[1:])
+    except LampError as e:
+        sys.exit(f'lamp: {e}')
+    except KeyboardInterrupt:
+        sys.exit(130)

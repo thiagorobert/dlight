@@ -1,0 +1,11 @@
+# Copy to ~/.config/lamp/schedule.txt. One line per set time:
+#   [weekdays|weekends]  HH:MM | sunset | sunrise [+-minutes]   off | on [bright 1-100] [warm 0-100]
+# A plain "on" brings back the last brightness and colour. Between two set times the lamp is left alone.
+
+zone Europe/London          # leave out to use the computer's own time zone
+place 51.48 0.00            # latitude and longitude, needed only for sunset and sunrise (worked out here, nothing is sent)
+quiet 23:00 07:00           # no attention signal in these hours
+
+07:00            on
+sunset-20        on bright 60 warm 90
+23:00            off
