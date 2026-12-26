@@ -1,23 +1,35 @@
 # dlight
 
 Control a **Google dLight** desk lamp (model GLAMP001) from the command line, on your own network: on, off, brightness,
-colour, slow fades, set times including sunset, and a calm "look here" signal. One Python file, standard library only.
-Nothing goes to the internet, and the lamp keeps the software it came with.
+colour, slow fades, set times including sunset, and a calm "look here" signal.
 
-## Install
+## Why
 
-Needs Linux with systemd and Python 3.9 or newer (tested with 3.12). The lamp must already be on your Wi-Fi.
+It is a nice desk lamp with Wi-Fi inside, but the small program its owner once wrote for it was lost. Other people had already worked out how it talks (see Thanks). So this is a new small program: one Python file, no
+packages, no account, and the lamp keeps the software it came with.
 
+## How it was useful
+
+- The lamp goes on in the morning and off at night by itself. The schedule started on a desktop computer and now runs on a small
+  board that is always on. A set time is done once, so a hand on the lamp always wins until the next one.
+- One key on a keypad runs `lamp toggle`. The lamp answers in about a third of a second.
+- A program that waits for you, such as an AI assistant, can say so with light: the colour slowly changes, and later goes back
+  to exactly what it was.
+
+## What you need
+
+- A Google dLight that is already on your Wi-Fi. This program can't put it there.
+- Linux with systemd and Python 3.9 or newer (tested with 3.12).
+
+## Start
+
+    git clone https://github.com/thiagorobert/dlight && cd dlight
     ./install.sh        # for your user, no sudo: the command `lamp` and the timer files, not started yet
     lamp find           # finds the lamp by its network name and remembers it
     lamp status
 
-`lamp` runs from this folder, so keep the folder where it is. If the router gives the lamp a new address, the tool finds it
-again by name.
+`lamp` runs from this folder, so keep the folder where it is. `~/.local/bin` must be in your PATH.
 
-## Commands
-
-    lamp status              is it on, how bright, how warm
     lamp on | off | toggle
     lamp bright N            1-100
     lamp warm N              0 = cool ... 100 = warm, or 2600-6000 in kelvin
@@ -26,46 +38,16 @@ again by name.
     lamp schedule            the set times that come next
     lamp info                model and versions
 
-`bright` and `warm` switch the lamp on; the lamp does that itself. A hand on the lamp always wins: it ends a fade and a signal.
+For set times, copy `schedule.example.txt` to `~/.config/lamp/schedule.txt`, change it, look at it with `lamp schedule`, then
+`systemctl --user enable --now lamp.timer`. More about this, the signal and the lamp's language: [docs/details.md](docs/details.md).
 
-## Schedule
+Tests, no lamp needed: `python3 -m unittest discover tests`
 
-    cp schedule.example.txt ~/.config/lamp/schedule.txt     # then edit it
-    lamp schedule                                           # check
-    systemctl --user enable --now lamp.timer                # start;  disable --now  stops it
+## What it can't do
 
-- Each set time is done once. In between the lamp is left alone, so what you change by hand stays until the next set time.
-- After the computer was off, only the newest missed time is done: the lamp gets the state that belongs to now.
-- If the lamp does not answer, it is tried once a minute for 10 minutes, then given up. See `journalctl --user -u lamp.service`.
-- Set times run while you are logged in. For a computer nobody logs in to: `loginctl enable-linger`.
-- Sunrise and sunset are worked out on your computer from the `place` line.
-
-## Attention signal
-
-For programs that wait for you. `lamp attention on` goes in 4 seconds to cool white and brighter (a cool lamp goes warm instead).
-`lamp attention off` goes back. Nothing happens while the lamp is off or in the `quiet` hours. The signal ends by itself after
-30 minutes, at the start of the quiet hours and at a set time; this needs `lamp.timer` running.
-
-If you switch the lamp off and on *at the lamp* during a signal, it comes back in the signal's colour; `lamp attention off` or
-`lamp toggle` still brings the old one back.
-
-## What the lamp speaks
-
-- It announces itself by mDNS as `GLAMP_<id>._ged7._tcp.local`, with versions and hardware address in the TXT record.
-- TCP port 3333, one connection at a time. The question is one JSON object: `commandId`, `deviceId` (the `<id>` above),
-  `commandType` and `commands`. The answer is a 4-byte length (big-endian) and JSON.
-- `QUERY_DEVICE_INFO` and `QUERY_DEVICE_STATES` ask. `EXECUTE` takes a list of `{"on": true}`, `{"brightness": 1-100}` and
-  `{"color": {"temperature": 2600-6000}}`, done in order.
-- Seen on software 2.2.6: brightness or colour switches the lamp on, even in one object with `"on": false`, so "off" goes last.
-  Colours are cut to steps of 100 K. An answer takes about 0.15 s. The lamp keeps brightness and colour while off.
-- There is no password: anyone on the same network can control the lamp.
-
-Not covered: putting the lamp on a new Wi-Fi, USB, and other firmware. The projects below do these. One of them warns not to connect
-the lamp's 24 V plug and a computer's USB port at the same time, because the lamp may feed current into the computer.
-
-## Tests
-
-    python3 -m unittest discover tests      # no lamp needed
+- Put the lamp on a Wi-Fi network, talk to it over USB, or change its firmware. The projects below do these.
+- Protect the lamp: it has no password, so anyone on the same network can switch it.
+- It was tried on one lamp, with the lamp's software 2.2.6.
 
 ## Thanks
 
@@ -75,4 +57,5 @@ The protocol was worked out by others. No code is copied from them:
 [newz2000/dlight-hermes](https://github.com/newz2000/dlight-hermes),
 [Dannyzen/open-dlight](https://github.com/Dannyzen/open-dlight).
 
-Not a Google product. No licence has been chosen yet, so all rights are reserved for now.
+Written with Claude (Anthropic's AI), which did most of the typing. Not a Google product and not affiliated with Google.
+MIT license, see [LICENSE](LICENSE).
